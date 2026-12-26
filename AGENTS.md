@@ -11,7 +11,7 @@ Blood isn't Rust. Read `blood guide language` and `blood guide std` before you w
 | `cli/` | Example program |
 | `oracle/`, `bench/` | Comparisons with ggml, which need a llama.cpp build |
 
-Finish with `blood check && blood lint && blood test && blood test --release --skip-tag property`.
+Run `blood pkg fetch` once in a new clone. Finish with `blood check && blood lint && blood test && blood test --release --skip-tag property`.
 
 - Property tests take a `std.Tape`, which only runs in Blood's VM, so release runs skip that tag.
 - Results must match ggml bit for bit, so the order of floating-point operations matters. Don't

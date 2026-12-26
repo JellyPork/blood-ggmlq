@@ -10,8 +10,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+      - run: blood pkg fetch
       - run: blood check && git diff --exit-code package.lock
       - run: blood lint
       - run: blood test
