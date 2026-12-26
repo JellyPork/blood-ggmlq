@@ -9,13 +9,15 @@ BLOOD_CPU=native GGML=/path/to/llama.cpp bench/run.sh 10 # this machine's instru
 
 ## Method
 
-- **Data:** 64 rows of 1,024 values (65,536 in total), from a fixed random generator. It fits in the
-  L2 cache, so this measures computation and not memory.
-- **Decoding:** `decode_into` against ggml's `to_float`, 400 times per run.
-- **Products:** `matvec` against `ggml_vec_dot_*` on each row, 1,600 times per run. Quantizing the
-  vector isn't included on either side.
-- **Result:** the best time of all runs, divided by 65,536. The two programs take turns. The best time
-  leaves out interruptions, so don't read it as a typical time.
+Both programs use the same 64 rows of 1,024 values, from a fixed random generator. The data fits in the
+L2 cache, so memory speed hardly matters.
+
+For decoding, `decode_into` runs against ggml's `to_float`, 400 times per run. For products, `matvec`
+runs against `ggml_vec_dot_*` on each row, 1,600 times per run. Neither side's time includes quantizing
+the vector.
+
+The two programs take turns. Each number is the best time of all runs divided by 65,536 values, so
+typical times are a bit higher.
 
 ## Results
 
@@ -37,10 +39,13 @@ best of 10 runs. A ratio under 1 means `ggmlq` was faster.
 | Product Q4_K | 0.097 | 0.050 | 0.028 | 3.50 | 1.79 |
 | Product Q8_0 | 0.086 | 0.052 | 0.034 | 2.55 | 1.49 |
 
-## Reading them
+## What the numbers mean
 
-- ggml's decoders are plain C that the compiler vectorizes, and they aren't its hot path. Being faster
-  there says little about running a model.
-- The products are the hot path, and ggml's hand-written kernels win. In the default build, Blood
-  0.0.23 expands `usdot` into widening multiplications; with `BLOOD_CPU=native` it uses `vpdpbusd`.
-- One machine and one CPU family. Run it on yours before you rely on it.
+An engine spends most of its time on products, and ggml's hand-written kernels are faster there. In the
+default build, Blood 0.0.23 expands `usdot` into widening multiplications. With `BLOOD_CPU=native` it
+uses `vpdpbusd`, which closes part of the gap.
+
+ggml's decoders are plain C that the compiler vectorizes, and engines rarely depend on them. Decoding
+faster than ggml won't make a model run faster.
+
+I only measured one machine, so run it on yours before you rely on these numbers.

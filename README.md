@@ -1,27 +1,26 @@
 # ggmlq
 
-Reads, writes and multiplies the quantized tensor formats of ggml and GGUF files, in pure
-[Blood](https://github.com/anomalyco/blood).
+`ggmlq` reads, writes and multiplies the quantized tensors in GGUF model files. It's written in
+[Blood](https://github.com/anomalyco/blood) and only needs `std`.
 
-Blood's own `gguf` package finds the tensors in a model file, but leaves their data as bytes.
-`ggmlq` turns those bytes into numbers.
+Blood's own `gguf` package finds the tensors in a model file but leaves their data as bytes. Use
+`ggmlq` to turn those bytes into `f32` values, or to multiply them by a vector as they are. The
+results have the same bits as ggml's.
 
 > [!WARNING]
-> **Experimental.** Blood is pre-alpha, and its ownership checker has known gaps. This package is
-> tested against ggml but not audited. It works with Blood 0.0.23 only; see [Compatibility](COMPATIBILITY.md).
+> This package is experimental. Blood is pre-alpha and its ownership checker has known gaps. I test
+> against ggml, but nobody has audited the code. Only Blood 0.0.23 is
+> [supported](COMPATIBILITY.md).
 
-- **Exact.** Decoding, encoding and products give the same bits as ggml. See [Testing](#testing).
-- **Contained.** No capabilities, no FFI, no `unsafe`, and no dependencies outside `std`.
-- **Strict.** Wrong lengths, NaNs and scales that don't fit are typed errors, not bad output.
+The library asks for no capabilities and has no FFI or `unsafe` code. If a length is wrong, an input
+is NaN or infinite, or a scale doesn't fit the format, you get a typed error.
 
 ## Install
 
 ```sh
-blood pkg add github:OWNER/blood-ggmlq@v0.1.0 --path ggmlq
+blood pkg add github:JellyPork/blood-ggmlq@v0.1.0 --path ggmlq
 blood pkg lock
 ```
-
-`OWNER` stands for the account that hosts this repository, which isn't published yet.
 
 ## Use
 
@@ -74,37 +73,32 @@ blood build ggmlq_cli.main -o ./ggmlq-cli
 | Q2_K, Q3_K, Q5_K, Q6_K | yes | no | no |
 | TQ1_0, TQ2_0 | yes | no | no |
 
-The IQ, MXFP4 and other newer types aren't supported: `Format.from_ggml_type` answers `.None` for
-them. Names such as Q4_K_M describe a whole file, which mixes several of these formats.
+`Format.from_ggml_type` returns `.None` for types it doesn't know, such as IQ and MXFP4. A name like
+Q4_K_M describes a whole file, which mixes several of the formats above.
 
-Products run on one thread. Split the rows yourself to use more.
+Products run on one thread. To use more, split the rows between them.
 
 ## Testing
 
-`blood test` runs everything, offline. What each part shows:
+`blood test` works offline. It compares the output for generated blocks with hashes that come from
+ggml's C code, which you can [regenerate](oracle/README.md). It also checks round trips, error cases,
+all 65,536 `f16` values and random bytes.
 
-- **Same bits as ggml:** hashes from ggml's own C code, for 64 generated blocks in each quantized
-  format, F16 and BF16. The [oracle](oracle/README.md) regenerates them.
-- **Real models:** `oracle/compare.c` decodes whole GGUF files with both. All 1,056 tensors compared
-  in four files were identical ([details](oracle/README.md#real-models)).
-- **Properties:** round trips stay within one step of the format, and products stay close to those
-  of the decoded rows.
-- **Limits:** every refusal, all 65,536 `f16` values, and random bytes in every format.
+I also decoded four real GGUF files with ggml and `ggmlq`. All 1,056 tensors I compared were
+[identical](oracle/README.md#real-models).
 
-These are tests, not proofs.
-
-ggml's kernels for other CPUs add in another order, so there its own products can differ from these
-in the last bits.
+Products match ggml's AVX2 kernels. Its kernels for other CPUs add in a different order, so their last
+bits can differ.
 
 ## Speed
 
-On one laptop, decoding takes 0.25 to 1.24 times as long as ggml, and products take 2.2 to 3.5 times
-as long, or 1.4 to 1.8 times with `BLOOD_CPU=native`. See the [numbers, method and
-caveats](bench/README.md).
+Products are slower than ggml's. On my laptop they take 2.2 to 3.5 times as long, or 1.4 to 1.8 times
+if you build with `BLOOD_CPU=native`. Decoding takes 0.25 to 1.24 times as long, depending on the
+format. The [benchmark page](bench/README.md) has every number and how I measured it.
 
 ## More
 
-[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Releasing](RELEASING.md) ·
-[MIT license](LICENSE) · [Notices](THIRD_PARTY_NOTICES.md)
-
-This project isn't affiliated with Anomaly or the ggml authors.
+See the [changelog](CHANGELOG.md), and [how to contribute](CONTRIBUTING.md) or
+[release](RELEASING.md). The code has an [MIT license](LICENSE) and follows ggml's, which has
+[its own notice](THIRD_PARTY_NOTICES.md). Neither Anomaly nor the ggml authors are involved in this
+project.
