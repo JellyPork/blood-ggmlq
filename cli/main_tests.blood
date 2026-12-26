@@ -1,0 +1,43 @@
+namespace ggmlq_cli
+
+priv fn text(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+/// A GGUF file with one tensor of 2 rows of 32 values and no metadata.
+priv fn model(tag: u32, data: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(1)
+    w.push_u64_le(0)
+    text(mut w, "w")
+    w.push_u32_le(2)
+    w.push_u64_le(32)
+    w.push_u64_le(2)
+    w.push_u32_le(tag)
+    w.push_u64_le(0)
+    while w.view_of().len() % 32 != 0 { w.push_u8(0) }
+    w.push_bytes(data)
+    w.into_vec()
+}
+
+test "lists and decodes a tensor" {
+    let xs = Vec.filled(64, 0.0f32)
+    xs[3] = -127.0
+    xs[40] = 254.0
+    let file = model(8, ggmlq.encode(.Q8_0, xs)?)
+    assert list(file)? == "w\tFormat.Q8_0\t32x2x1x1\t-127.0\t254.0\n"
+    assert decode(file, "w")? == ggmlq.encode(.F32, xs)?
+}
+
+test "explains files and tensors it can't read" {
+    assert (try list(b"not a model")).is_err()
+    let file = model(8, Vec.filled(68, 0u8))
+    assert (try decode(file, "v")).is_err()
+    // Cut inside the tensor data.
+    assert (try decode(file[0..file.len() - 1], "w")).is_err()
+    // IQ4_NL is a valid type that `ggmlq` doesn't read.
+    assert list(model(20, Vec.filled(36, 0u8)))? == "w\tggml type 20 isn't supported\n"
+}

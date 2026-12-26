@@ -1,0 +1,73 @@
+/// Prints the best time per element for decoding and multiplying 64 rows of 1024 values.
+/// `bench/ggml.c` does the same with ggml. `bench/run.sh` runs both in turns.
+namespace ggmlq_bench
+
+const N: u64 = 65536
+const COLS: u64 = 1024
+const TRIALS: u64 = 400
+
+/// The same bytes as `fill` in `ggml.c`: random codes, with ordinary scales in each block.
+@overflow(wrap)
+priv fn fill(f: ggmlq.Format, s0: u64, s1: u64) -> Vec<u8> {
+    let state: u64 = 42
+    let bytes = f.block_bytes()
+    let out: Vec<u8> = []
+    for _ in 0..N / f.block_elements() * bytes {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push(((state >> 32) & 255).to_u8())
+    }
+    for i in 0..N / f.block_elements() {
+        out[i * bytes + s0 + 1] = 0x24
+        out[i * bytes + s1 + 1] = 0x24
+    }
+    out
+}
+
+priv fn report(name: str, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blood\t$name\t${ns.to_f64() / N.to_f64()}\n")?
+}
+
+priv fn decode(name: str, f: ggmlq.Format, s0: u64, s1: u64) needs { std.sys.Stdio } fails { std.sys.IoError, ggmlq.Error } {
+    let src = fill(f, s0, s1)
+    let out = Vec.filled(N, 0.0f32)
+    let best = std.u64.MAX
+    for _ in 0..TRIALS {
+        let start = std.perf.now_ns()
+        ggmlq.decode_into(f, src, mut out)?
+        best = std.num.min(best, std.perf.now_ns() - start)
+        let _ = out[N - 1].black_box()
+    }
+    report("decode $name", best)?
+}
+
+priv fn product(name: str, f: ggmlq.Format, s1: u64) needs { std.sys.Stdio } fails { std.sys.IoError, ggmlq.Error } {
+    let rows = fill(f, 0, s1)
+    let xs: Vec<f32> = []
+    for i in 0..COLS { xs.push((i * 7919 % 2001).to_f32() / 100.0 - 10.0) }
+    let a = ggmlq.Activations.new(f, xs)?
+    let out = Vec.filled(N / COLS, 0.0f32)
+    let best = std.u64.MAX
+    for _ in 0..TRIALS * 4 {
+        let start = std.perf.now_ns()
+        a.matvec(rows, mut out)?
+        best = std.num.min(best, std.perf.now_ns() - start)
+        let _ = out[0].black_box()
+    }
+    report("dot $name", best)?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, ggmlq.Error } {
+    decode("Q8_0", .Q8_0, 0, 0)?
+    decode("Q4_0", .Q4_0, 0, 0)?
+    decode("Q5_0", .Q5_0, 0, 0)?
+    decode("Q2_K", .Q2_K, 80, 82)?
+    decode("Q3_K", .Q3_K, 108, 108)?
+    decode("Q4_K", .Q4_K, 0, 2)?
+    decode("Q5_K", .Q5_K, 0, 2)?
+    decode("Q6_K", .Q6_K, 208, 208)?
+    product("Q8_0", .Q8_0, 0)?
+    product("Q4_0", .Q4_0, 0)?
+    product("Q4_K", .Q4_K, 2)?
+}

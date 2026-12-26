@@ -1,0 +1,245 @@
+/// Decoders from every [[Format]] to `f32`. Each keeps ggml's order of floating-point operations,
+/// so results match `dequantize_row_*` bit for bit.
+namespace ggmlq
+
+/// Decodes `out.len()` values of format `f` from `src`, which must hold exactly those values.
+/// To decode one row of a matrix, pass that row's bytes.
+pub fn decode_into(f: Format, src: [u8], mut out: [f32]) fails { Error } {
+    check_len(f, out.len(), src.len())?
+    let elements = f.block_elements()
+    let bytes = f.block_bytes()
+    for i in 0..out.len() / elements {
+        let b = src[i * bytes..(i + 1) * bytes]
+        let at = i * elements
+        match f {
+            .F32 => { out[at] = std.f32.from_bits(read_u16(b, 0).to_u32() | (read_u16(b, 2).to_u32() << 16)) }
+            .F16 => { out[at] = read_f16(b, 0) }
+            .BF16 => { out[at] = std.f32.from_bits(read_u16(b, 0).to_u32() << 16) }
+            .Q4_0 => q4_0(b, mut out, at)
+            .Q4_1 => q4_1(b, mut out, at)
+            .Q5_0 => q5_0(b, mut out, at)
+            .Q5_1 => q5_1(b, mut out, at)
+            .Q8_0 => q8_0(b, mut out, at)
+            .Q2_K => q2_k(b, mut out, at)
+            .Q3_K => q3_k(b, mut out, at)
+            .Q4_K => q4_k(b, mut out, at)
+            .Q5_K => q5_k(b, mut out, at)
+            .Q6_K => q6_k(b, mut out, at)
+            .TQ1_0 => tq1_0(b, mut out, at)
+            .TQ2_0 => tq2_0(b, mut out, at)
+        }
+    }
+}
+
+/// Decodes all of `src` into a new vector.
+pub fn decode(f: Format, src: [u8]) -> Vec<f32> fails { Error } {
+    let blocks = src.len() / f.block_bytes()
+    if blocks > std.u64.MAX / f.block_elements() { fail .BadLength { want: std.u64.MAX, got: src.len() } }
+    let elements = blocks * f.block_elements()
+    check_len(f, elements, src.len())?
+    let out = Vec.filled(elements, 0.0f32)
+    decode_into(f, src, mut out)?
+    out
+}
+
+/// Writes `(code - bias) * scale` for 16 codes. Whole vectors avoid a bounds check per value.
+@inline(always)
+priv fn put_scaled(codes: simd<u8, 16>, bias: i32, scale: f32, mut out: [f32], at: u64) {
+    let c: [u8; 16] = codes.to_array()
+    let y: [f32; 16] = [0.0; 16]
+    for i in 0..16 { y[i] = (c[i].to_i32() - bias).to_f32() * scale }
+    put_16(y, mut out, at)
+}
+
+/// Writes `code * scale + low` for 16 codes.
+@inline(always)
+priv fn put_offset(codes: simd<u8, 16>, scale: f32, low: f32, mut out: [f32], at: u64) {
+    let c: [u8; 16] = codes.to_array()
+    let y: [f32; 16] = [0.0; 16]
+    for i in 0..16 { y[i] = c[i].to_f32() * scale + low }
+    put_16(y, mut out, at)
+}
+
+@inline(always)
+priv fn put_16(y: [f32; 16], mut out: [f32], at: u64) {
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, 0), mut out, at)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, 8), mut out, at + 8)
+}
+
+/// Bits `shift..` of 16 bytes, kept by `mask`.
+@inline(always)
+priv fn field(b: [u8], at: u64, shift: u8, mask: u8) -> simd<u8, 16> {
+    (std.simd.u8x16.load(b, at) >> shift) & std.simd.u8x16.splat(mask)
+}
+
+priv fn q4_0(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 0)
+    put_scaled(field(b, 2, 0, 15), 8, d, mut out, at)
+    put_scaled(field(b, 2, 4, 15), 8, d, mut out, at + 16)
+}
+
+priv fn q4_1(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 0)
+    let m = read_f16(b, 2)
+    put_offset(field(b, 4, 0, 15), d, m, mut out, at)
+    put_offset(field(b, 4, 4, 15), d, m, mut out, at + 16)
+}
+
+/// The fifth bits of a `Q5_0` or `Q5_1` block, one per element.
+@inline
+priv fn fifth_bits(b: [u8], at: u64) -> u32 {
+    read_u16(b, at).to_u32() | (read_u16(b, at + 2).to_u32() << 16)
+}
+
+priv fn q5_0(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 0)
+    let high = fifth_bits(b, 2)
+    for j in 0..16u32 {
+        let k = j.to_u64()
+        let q = b[6 + k].to_u32()
+        let low = (q & 15) | (((high >> j) & 1) << 4)
+        let top = (q >> 4) | (((high >> (j + 16)) & 1) << 4)
+        out[at + k] = (low.to_i32() - 16).to_f32() * d
+        out[at + 16 + k] = (top.to_i32() - 16).to_f32() * d
+    }
+}
+
+priv fn q5_1(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 0)
+    let m = read_f16(b, 2)
+    let high = fifth_bits(b, 4)
+    for j in 0..16u32 {
+        let k = j.to_u64()
+        let q = b[8 + k].to_u32()
+        let low = (q & 15) | (((high >> j) & 1) << 4)
+        let top = (q >> 4) | (((high >> (j + 16)) & 1) << 4)
+        out[at + k] = low.to_f32() * d + m
+        out[at + 16 + k] = top.to_f32() * d + m
+    }
+}
+
+priv fn q8_0(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 0)
+    // Flipping the top bit adds 128 to an `i8`, which the bias takes off again.
+    let flip = std.simd.u8x16.splat(128)
+    put_scaled(std.simd.u8x16.load(b, 2) ^ flip, 128, d, mut out, at)
+    put_scaled(std.simd.u8x16.load(b, 18) ^ flip, 128, d, mut out, at + 16)
+}
+
+priv fn q2_k(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 80)
+    let min = read_f16(b, 82)
+    for s in 0..16 {
+        // Sub-block `s` is a run of 16 values: 2 bits each, from 16 bytes shared by 4 sub-blocks.
+        let scale = d * (b[s] & 15).to_f32()
+        let low = min * (b[s] >> 4).to_f32()
+        let from = 16 + (s / 8) * 32 + (s % 2) * 16
+        let shift = ((s % 8) / 2 * 2).to_u8()
+        put_offset(field(b, from, shift, 3), scale, -low, mut out, at + s * 16)
+    }
+}
+
+priv fn q3_k(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 108)
+    for s in 0..16 {
+        // 6-bit scales: 16 low nibbles in 8 bytes, then 16 pairs of high bits in 4 bytes.
+        let nibble = if s < 8 { b[96 + s] & 15 } else { b[96 + s - 8] >> 4 }
+        let high = (b[104 + s % 4] >> (s / 4 * 2).to_u8()) & 3
+        let scale = d * ((nibble | (high << 4)).to_i32() - 32).to_f32()
+        let half = (s % 2) * 16
+        let from = 32 + (s / 8) * 32 + half
+        let shift = ((s % 8) / 2 * 2).to_u8()
+        let bit = (s / 2).to_u8()
+        let codes = field(b, from, shift, 3) | (field(b, half, bit, 1) << 2)
+        put_scaled(codes, 4, scale, mut out, at + s * 16)
+    }
+}
+
+/// The 6-bit scale and minimum of sub-block `j` of a `Q4_K` or `Q5_K` block.
+@inline
+priv fn scale_min(b: [u8], j: u64) -> (u8, u8) {
+    if j < 4 {
+        (b[4 + j] & 63, b[8 + j] & 63)
+    } else {
+        ((b[8 + j] & 15) | ((b[j] >> 6) << 4), (b[8 + j] >> 4) | ((b[4 + j] >> 6) << 4))
+    }
+}
+
+priv fn q4_k(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 0)
+    let min = read_f16(b, 2)
+    for s in 0..8 {
+        let (sc, m) = scale_min(b, s)
+        let scale = d * sc.to_f32()
+        let low = min * m.to_f32()
+        let from = 16 + s / 2 * 32
+        let shift = (s % 2 * 4).to_u8()
+        put_offset(field(b, from, shift, 15), scale, -low, mut out, at + s * 32)
+        put_offset(field(b, from + 16, shift, 15), scale, -low, mut out, at + s * 32 + 16)
+    }
+}
+
+priv fn q5_k(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 0)
+    let min = read_f16(b, 2)
+    for s in 0..8 {
+        let (sc, m) = scale_min(b, s)
+        let scale = d * sc.to_f32()
+        let low = min * m.to_f32()
+        let from = 48 + s / 2 * 32
+        let shift = (s % 2 * 4).to_u8()
+        let bit = s.to_u8()
+        for l in [0u64, 16u64] {
+            let codes = field(b, from + l, shift, 15) | (field(b, 16 + l, bit, 1) << 4)
+            put_offset(codes, scale, -low, mut out, at + s * 32 + l)
+        }
+    }
+}
+
+priv fn q6_k(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 208)
+    for s in 0..16 {
+        // Two halves of 128 values; in each, four groups of 32 share their bytes of high bits.
+        let half = s / 8
+        let group = s % 8 / 2
+        let side = s % 2 * 16
+        let scale = d * b[192 + s].to_i8().to_f32()
+        let from = half * 64 + group % 2 * 32 + side
+        let shift = (group / 2 * 4).to_u8()
+        let high = 128 + half * 32 + side
+        let bits = (group * 2).to_u8()
+        let codes = field(b, from, shift, 15) | (field(b, high, bits, 3) << 4)
+        put_scaled(codes, 32, scale, mut out, at + s * 16)
+    }
+}
+
+const POW3: [u8; 5] = [1, 3, 9, 27, 81]
+
+/// Trit `n` of a byte that packs base-3 digits as a fraction of 256.
+@inline @overflow(wrap)
+priv fn trit(q: u8, n: u64) -> f32 {
+    (((q * POW3[n]).to_u32() * 3) >> 8).to_f32() - 1.0
+}
+
+priv fn tq1_0(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 52)
+    for n in 0..5 {
+        for m in 0..32 { out[at + n * 32 + m] = trit(b[m], n) * d }
+        for m in 0..16 { out[at + 160 + n * 16 + m] = trit(b[32 + m], n) * d }
+    }
+    for n in 0..4 {
+        for m in 0..4 { out[at + 240 + n * 4 + m] = trit(b[48 + m], n) * d }
+    }
+}
+
+priv fn tq2_0(b: [u8], mut out: [f32], at: u64) {
+    let d = read_f16(b, 64)
+    for j in 0..2 {
+        for l in 0..4 {
+            for m in 0..32 {
+                let q = (b[j * 32 + m] >> (l * 2).to_u8()) & 3
+                out[at + j * 128 + l * 32 + m] = (q.to_i32() - 1).to_f32() * d
+            }
+        }
+    }
+}

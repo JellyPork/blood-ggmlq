@@ -1,0 +1,8 @@
+/// `ggmlq-bench`: times `ggmlq` with the same data and method as `bench/ggml.c`.
+Package {
+    name: "ggmlq-bench"
+    version: "0.1.0"
+    entry: "ggmlq_bench.main"
+    deps: [Dep { name: "ggmlq", source: .Path { path: "../ggmlq" }, caps: [] }]
+    caps: [.Stdio]
+}

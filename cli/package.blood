@@ -1,0 +1,12 @@
+/// `ggmlq-cli`: lists the tensors of a GGUF file and decodes one to raw `f32`. An example of
+/// `ggmlq` with Blood's own `gguf` package.
+Package {
+    name: "ggmlq-cli"
+    version: "0.1.0"
+    entry: "ggmlq_cli.main"
+    deps: [
+        Dep { name: "ggmlq", source: .Path { path: "../ggmlq" }, caps: [] }
+        Dep { name: "gguf", source: .Blood, caps: [] }
+    ]
+    caps: [.Env, .Fs, .Stdio]
+}

@@ -1,0 +1,198 @@
+/// Products of quantized rows with a vector, in integers, without decoding the rows.
+///
+/// The vector is quantized once to 8 bits, then multiplied by as many rows as you like. Sums are
+/// accumulated in the same lanes and order as ggml's AVX2 kernels, so results are bit-identical to
+/// theirs on any CPU.
+namespace ggmlq
+
+/// A vector quantized to 8 bits for multiplying rows of one [[Format]].
+pub struct Activations {
+    priv format: Format,
+    priv len: u64,
+    priv q: Vec<i8>,
+    priv scale: Vec<f32>,
+    /// Eight sums per block. For `Q4_K`, of each run of 32 codes. Otherwise of the four codes in
+    /// each `i32` lane, times the bias that makes the row's codes unsigned.
+    priv sums: Vec<i32>,
+}
+
+/// Whether [[Activations]] can multiply rows of format `f`.
+pub fn Format.can_dot(f: Format) -> bool { f == .Q8_0 || f == .Q4_0 || f == .Q4_K }
+
+/// Quantizes `xs` to multiply rows of format `f`.
+pub fn Activations.new(f: Format, xs: [f32]) -> Activations fails { Error } {
+    let a = Activations { format: f, len: 0, q: [], scale: [], sums: [] }
+    a.set(f, xs)?
+    a
+}
+
+/// Replaces the vector, reusing the buffers. After a failure `a` is empty.
+pub fn Activations.set(mut a: Activations, f: Format, xs: [f32]) fails { Error } {
+    a.len = 0
+    a.format = f
+    a.q.clear()
+    a.scale.clear()
+    a.sums.clear()
+    if !f.can_dot() { fail .Unsupported { format: f } }
+    let block = f.block_elements()
+    if xs.len() % block != 0 { fail .PartialBlock { elements: xs.len(), block } }
+    for i in 0..xs.len() / block {
+        let run = xs[i * block..(i + 1) * block]
+        let top = peak(run, i * block)?
+        if f == .Q4_K { a.push_q8_k(run, top) } else { a.push_q8_0(run, top, i * block)? }
+    }
+    a.len = xs.len()
+}
+
+/// Elements in the vector.
+pub fn Activations.len(a: Activations) -> u64 { a.len }
+
+/// ggml's `quantize_row_q8_0`: it rounds ties to even, unlike the reference used for files.
+priv fn Activations.push_q8_0(mut a: Activations, xs: [f32], top: f32, first: u64) fails { Error } {
+    let d = (top.abs() / 127.0).to_f16().to_f32()
+    if !is_finite(d) { fail .ScaleOverflow { index: first } }
+    let scaled = if top == 0.0 { 0.0 } else { 127.0 / top.abs() }
+    let id = if is_finite(scaled) { scaled } else { 0.0 }
+    a.scale.push(d)
+    let bias: i32 = if a.format == .Q8_0 { 128 } else { 8 }
+    for k in 0..8 {
+        let sum: i32 = 0
+        for j in 0..4 {
+            let q = (xs[k * 4 + j] * id).round_ties_even().to_i8()
+            sum += q.to_i32()
+            a.q.push(q)
+        }
+        a.sums.push(sum * bias)
+    }
+}
+
+/// ggml's `quantize_row_q8_K`: a signed scale maps the peak to -127.
+priv fn Activations.push_q8_k(mut a: Activations, xs: [f32], top: f32) {
+    let scaled = if top == 0.0 { 0.0 } else { -127.0 / top }
+    let id = if is_finite(scaled) { scaled } else { 0.0 }
+    a.scale.push(if id == 0.0 { 0.0 } else { 1.0 / id })
+    for k in 0..8 {
+        let sum: i32 = 0
+        for j in 0..32 {
+            let q = (xs[k * 32 + j] * id).round_ties_even().to_i8()
+            sum += q.to_i32()
+            a.q.push(q)
+        }
+        a.sums.push(sum)
+    }
+}
+
+/// The product of one encoded row with the vector. `row` must hold `a.len()` values.
+pub fn Activations.dot(a: Activations, row: [u8]) -> f32 fails { Error } {
+    check_len(a.format, a.len, row.len())?
+    a.dot_row(row)
+}
+
+/// Multiplies a row-major matrix of `out.len()` encoded rows by the vector.
+pub fn Activations.matvec(a: Activations, rows: [u8], mut out: [f32]) fails { Error } {
+    let bytes = a.format.encoded_len(a.len)?
+    if out.len() != 0 && bytes > std.u64.MAX / out.len() {
+        fail .BadLength { want: std.u64.MAX, got: rows.len() }
+    }
+    if rows.len() != bytes * out.len() { fail .BadLength { want: bytes * out.len(), got: rows.len() } }
+    for r in 0..out.len() { out[r] = a.dot_row(rows[r * bytes..(r + 1) * bytes]) }
+}
+
+@inline
+priv fn Activations.dot_row(a: Activations, row: [u8]) -> f32 {
+    match a.format {
+        .Q8_0 => dot_q8_0(row, a.q, a.scale, a.sums)
+        .Q4_0 => dot_q4_0(row, a.q, a.scale, a.sums)
+        _ => dot_q4_k(row, a.q, a.scale, a.sums)
+    }
+}
+
+/// [[read_f16]] in integer steps. Blood 0.0.23 loads an `f16` into part of the register that holds
+/// the running sum, so with `read_f16` each block waits for the one before it. This is 2^112 times
+/// a float with the same digits, which is exact; infinities and NaNs take the plain path.
+@inline(always)
+priv fn read_scale(b: [u8], at: u64) -> f32 {
+    let h = read_u16(b, at).to_u32()
+    if (h & 0x7c00) == 0x7c00 { return read_f16(b, at) }
+    std.f32.from_bits(((h & 0x7fff) << 13) | ((h & 0x8000) << 16)) * std.f32.from_bits(0x7780_0000)
+}
+
+/// Adds eight lanes in the order of ggml's `hsum_float_8`.
+@inline
+priv fn sum_lanes(v: simd<f32, 8>) -> f32 {
+    let x: [f32; 8] = v.to_array()
+    let a = (x[4] + x[0]) + (x[6] + x[2])
+    let b = (x[5] + x[1]) + (x[7] + x[3])
+    a + b
+}
+
+// Wrapping is safe in the kernels below: a lane adds 4 products per 32 codes, each at most
+// 255 * 127, and `dot_q4_k` adds 8 lanes of at most 4 * 15 * 127 * 63. All fit in an `i32`.
+
+@overflow(wrap)
+priv fn dot_q8_0(row: [u8], q: [i8], scale: [f32], sums: [i32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let zero = std.simd.i32x8.splat(0)
+    let flip = std.simd.u8x32.splat(128)
+    for i in 0..scale.len() {
+        let b = row[i * 34..i * 34 + 34]
+        let d = std.simd.f32x8.splat(read_scale(b, 0) * scale[i])
+        let s = std.simd.i8x32.load_slice(q, i * 32)
+        // Flipping the top bit turns an `i8` code into that code plus 128, as a `u8`.
+        let total = std.simd.u8x32.usdot(zero, std.simd.u8x32.load(b, 2) ^ flip, s) - std.simd.i32x8.load_slice(sums, i * 8)
+        acc = std.simd.f32x8.fma(d, total.to_f32(), acc)
+    }
+    sum_lanes(acc)
+}
+
+@overflow(wrap)
+priv fn dot_q4_0(row: [u8], q: [i8], scale: [f32], sums: [i32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let zero = std.simd.i32x8.splat(0)
+    for i in 0..scale.len() {
+        let b = row[i * 18..i * 18 + 18]
+        let d = std.simd.f32x8.splat(read_scale(b, 0) * scale[i])
+        let packed = std.simd.u8x16.load(b, 2)
+        let low: [u8; 16] = (packed & std.simd.u8x16.splat(15)).to_array()
+        let high: [u8; 16] = (packed >> 4).to_array()
+        let codes: [u8; 32] = [0; 32]
+        for j in 0..16 {
+            codes[j] = low[j]
+            codes[16 + j] = high[j]
+        }
+        let s = std.simd.i8x32.load_slice(q, i * 32)
+        let total = std.simd.u8x32.usdot(zero, std.simd.u8x32.from_array(codes), s) - std.simd.i32x8.load_slice(sums, i * 8)
+        acc = std.simd.f32x8.fma(d, total.to_f32(), acc)
+    }
+    sum_lanes(acc)
+}
+
+@overflow(wrap)
+priv fn dot_q4_k(row: [u8], q: [i8], scale: [f32], sums: [i32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let low = std.simd.f32x4.splat(0.0)
+    let mask = std.simd.u8x32.splat(15)
+    let zero = std.simd.i32x8.splat(0)
+    for i in 0..scale.len() {
+        let b = row[i * 144..i * 144 + 144]
+        let total = zero
+        let mins: [i32; 4] = [0; 4]
+        for p in 0..4 {
+            let (sc0, m0) = scale_min(b, p * 2)
+            let (sc1, m1) = scale_min(b, p * 2 + 1)
+            let codes = std.simd.u8x32.load(b, 16 + p * 32)
+            let at = i * 256 + p * 64
+            let x0 = std.simd.u8x32.usdot(zero, codes & mask, std.simd.i8x32.load_slice(q, at))
+            let x1 = std.simd.u8x32.usdot(zero, (codes >> 4) & mask, std.simd.i8x32.load_slice(q, at + 32))
+            total = total + x0 * std.simd.i32x8.splat(sc0.to_i32()) + x1 * std.simd.i32x8.splat(sc1.to_i32())
+            mins[p] = m0.to_i32() * sums[i * 8 + p * 2] + m1.to_i32() * sums[i * 8 + p * 2 + 1]
+        }
+        let d = scale[i] * read_scale(b, 0)
+        let dmin = -scale[i] * read_scale(b, 2)
+        let m = std.simd.f32x4.from_array([mins[0].to_f32(), mins[1].to_f32(), mins[2].to_f32(), mins[3].to_f32()])
+        low = std.simd.f32x4.fma(std.simd.f32x4.splat(dmin), m, low)
+        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(d), total.to_f32(), acc)
+    }
+    let l: [f32; 4] = low.to_array()
+    sum_lanes(acc) + ((l[0] + l[2]) + (l[1] + l[3]))
+}

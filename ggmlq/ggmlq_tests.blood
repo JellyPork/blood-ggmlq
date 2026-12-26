@@ -1,0 +1,177 @@
+/// Properties, edge cases and refusals of `ggmlq`.
+namespace ggmlq
+
+/// Draws `n` values in steps of 1/64 between -512 and 512.
+priv fn draw(mut t: std.Tape, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push((t.pick(65537).to_i64() - 32768).to_f32() / 64.0) }
+    out
+}
+
+/// The largest error of a round trip through `f`, and the largest magnitude and range of a block.
+priv fn worst(f: Format, xs: [f32]) -> f32 fails { Error } {
+    let back = decode(f, encode(f, xs)?)?
+    let most: f32 = 0.0
+    for i in 0..xs.len() { most = std.num.max(most, (back[i] - xs[i]).abs()) }
+    most
+}
+
+test "format tags and sizes round-trip" {
+    for f in FORMATS {
+        assert Format.from_ggml_type(f.ggml_type()) == .Some(f)
+        assert f.encoded_len(f.block_elements() * 3)? == f.block_bytes() * 3
+    }
+    assert Format.from_ggml_type(4).is_none()
+    assert Format.from_ggml_type(std.u32.MAX).is_none()
+}
+
+@tag("property")
+test "a round trip stays within the step of the format" (seed: u64, mut t: std.Tape) {
+    let xs = draw(mut t, 32)
+    let top: f32 = 0.0
+    let low = xs[0]
+    let high = xs[0]
+    for x in xs {
+        top = std.num.max(top, x.abs())
+        low = std.num.min(low, x)
+        high = std.num.max(high, x)
+    }
+    // Half a step, plus a little for rounding the scale to f16. The centered formats lose a whole
+    // step at the end of the range opposite the peak.
+    let slack = top * 0.002 + 0.0001
+    assert worst(.F32, xs)? == 0.0
+    assert worst(.F16, xs)? <= slack
+    assert worst(.BF16, xs)? <= top / 128.0
+    assert worst(.Q8_0, xs)? <= top / 127.0 * 0.5 + slack
+    assert worst(.Q4_0, xs)? <= top / 8.0 + slack
+    assert worst(.Q5_0, xs)? <= top / 16.0 + slack
+    assert worst(.Q4_1, xs)? <= (high - low) / 15.0 * 0.5 + slack * 2.0
+    assert worst(.Q5_1, xs)? <= (high - low) / 31.0 * 0.5 + slack * 2.0
+}
+
+@tag("property")
+test "a product is close to the product of the decoded row" (seed: u64, mut t: std.Tape) {
+    let xs = draw(mut t, 256)
+    for f in [Format.Q8_0, Format.Q4_0, Format.Q4_K] {
+        let row: Vec<u8> = []
+        for _ in 0..f.encoded_len(256)? { row.push(t.pick(256).to_u8()) }
+        for i in 0..256 / f.block_elements() {
+            // Scales between 2^-6 and 2^-2, which are ordinary weights.
+            row[i * f.block_bytes() + 1] = 0x24 + t.pick(16).to_u8()
+            if f == .Q4_K { row[3] = 0x24 + t.pick(16).to_u8() }
+        }
+        let weights = decode(f, row)?
+        let exact: f64 = 0.0
+        let size: f64 = 0.0
+        for i in 0..256 {
+            exact += weights[i].to_f64() * xs[i].to_f64()
+            size += weights[i].to_f64().abs()
+        }
+        let got = Activations.new(f, xs)?.dot(row)?.to_f64()
+        // Each activation is off by at most half of 1/127 of the peak, which is at most 512.
+        assert (got - exact).abs() <= size * 512.0 / 127.0 * 0.51 + 1.0
+    }
+}
+
+test "both ways to read an f16 agree on every value" {
+    for h in 0..65536u32 {
+        let b: [u8; 2] = [(h & 255).to_u8(), (h >> 8).to_u8()]
+        assert read_scale(b, 0).to_bits() == read_f16(b, 0).to_bits()
+    }
+}
+
+test "matvec multiplies each row, and set reuses the vector" {
+    let xs: Vec<f32> = []
+    for i in 0..64 { xs.push(i.to_f32() - 20.0) }
+    let ys: Vec<f32> = []
+    for i in 0..192 { ys.push((i % 7).to_f32() * 0.25 - 0.5) }
+    let rows = encode(.Q8_0, ys)?
+    let a = Activations.new(.Q4_0, xs)?
+    a.set(.Q8_0, xs)?
+    assert a.len() == 64
+    let out: [f32; 3] = [0.0; 3]
+    a.matvec(rows, mut out)?
+    for r in 0..3 { assert out[r] == a.dot(rows[r * 68..(r + 1) * 68])? }
+    assert (try a.matvec(rows, mut out[0..2])) is .Err(.BadLength { .. })
+}
+
+test "zero and tiny blocks decode to zero" {
+    for f in [Format.Q4_0, Format.Q4_1, Format.Q5_0, Format.Q5_1, Format.Q8_0] {
+        for x in [0.0f32, 1.0e-42f32, -1.0e-42f32] {
+            for y in decode(f, encode(f, Vec.filled(32, x))?)? { assert y == 0.0 }
+        }
+    }
+    let row = encode(.Q8_0, Vec.filled(32, 1.0f32))?
+    for x in [0.0f32, 1.0e-42f32] { assert Activations.new(.Q8_0, Vec.filled(32, x))?.dot(row)? == 0.0 }
+    assert Activations.new(.Q4_K, Vec.filled(256, 0.0f32))?.dot(Vec.filled(144, 1u8))? == 0.0
+}
+
+test "values that a format can't hold are refused" {
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    for f in [Format.Q4_0, Format.Q4_1, Format.Q5_0, Format.Q5_1, Format.Q8_0] {
+        let xs = Vec.filled(64, 1.0f32)
+        xs[40] = nan
+        assert (try encode(f, xs)) is .Err(.NotFinite(40))
+        xs[40] = 1.0e30
+        assert (try encode(f, xs)) is .Err(.ScaleOverflow(32))
+    }
+    let xs = Vec.filled(256, 1.0f32)
+    xs[7] = nan
+    assert (try Activations.new(.Q4_K, xs)) is .Err(.NotFinite(7))
+    assert decode(.BF16, encode(.BF16, [nan])?)?[0] != 0.0
+    assert (try encode(.Q6_K, Vec.filled(256, 1.0f32))) is .Err(.Unsupported(.Q6_K))
+    assert (try Activations.new(.Q6_K, Vec.filled(256, 1.0f32))) is .Err(.Unsupported(.Q6_K))
+}
+
+test "ties round the way ggml rounds them" {
+    let xs = Vec.filled(32, 0.0f32)
+    xs[0] = 127.0
+    xs[1] = 0.5
+    xs[2] = 2.5
+    xs[3] = -2.5
+    // Files round away from zero, and activations to even.
+    let file = decode(.Q8_0, encode(.Q8_0, xs)?)?
+    assert file[1] == 1.0 && file[2] == 3.0 && file[3] == -3.0
+    let ones = encode(.Q8_0, Vec.filled(32, 127.0f32))?
+    assert Activations.new(.Q8_0, xs)?.dot(ones)? == 127.0 * 127.0
+    xs[3] = 0.0
+    assert Activations.new(.Q8_0, xs)?.dot(ones)? == 129.0 * 127.0
+    let half = decode(.BF16, encode(.BF16, [std.f32.from_bits(0x3f80_8000), std.f32.from_bits(0x3f81_8000)])?)?
+    assert half[0].to_bits() == 0x3f80_0000 && half[1].to_bits() == 0x3f82_0000
+}
+
+test "wrong lengths are refused for every format" {
+    for f in FORMATS {
+        let bytes = f.block_bytes()
+        let out = Vec.filled(f.block_elements(), 0.0f32)
+        assert (try decode_into(f, Vec.filled(bytes - 1, 0u8), mut out)) is .Err(.BadLength { .. })
+        assert (try decode_into(f, Vec.filled(bytes + 1, 0u8), mut out)) is .Err(.BadLength { .. })
+        assert (try decode(f, Vec.filled(bytes * 2 - 1, 0u8))).is_err()
+        assert decode(f, [])?.len() == 0
+        if f.block_elements() > 1 { assert (try f.encoded_len(f.block_elements() + 1)) is .Err(.PartialBlock { .. }) }
+    }
+    assert (try Format.F32.encoded_len(std.u64.MAX)) is .Err(.BadLength { .. })
+}
+
+/// Any bytes at all decode without a trap, since every code is valid.
+@tag("property")
+test "decoding random bytes never traps" (seed: u64, mut t: std.Tape) {
+    for f in FORMATS {
+        let src: Vec<u8> = []
+        for _ in 0..f.block_bytes() { src.push(t.pick(256).to_u8()) }
+        assert decode(f, src)?.len() == f.block_elements()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn convert_without_allocating(xs: [f32], mut bytes: [u8], mut back: [f32]) fails { Error } {
+    encode_into(.Q4_0, xs, mut bytes)?
+    decode_into(.Q4_0, bytes, mut back)?
+}
+
+test "converting into slices doesn't allocate" {
+    let back = Vec.filled(64, 0.0f32)
+    let bytes = Vec.filled(36, 0u8)
+    convert_without_allocating(Vec.filled(64, 1.5f32), mut bytes, mut back)?
+    assert back[63] == 1.5
+}

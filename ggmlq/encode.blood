@@ -1,0 +1,149 @@
+/// Encoders from `f32`. The bytes match ggml's reference quantizers (`quantize_row_*_ref`) for
+/// every finite input whose block scale fits in `f16`; other blocks are refused, not corrupted.
+namespace ggmlq
+
+/// Whether [[encode_into]] can write format `f`. K-quants and ternary formats are read-only.
+pub fn Format.can_encode(f: Format) -> bool {
+    match f {
+        .F32 | .F16 | .BF16 | .Q4_0 | .Q4_1 | .Q5_0 | .Q5_1 | .Q8_0 => true,
+        _ => false,
+    }
+}
+
+/// Encodes `xs` as format `f` into `out`, which must be exactly `f.encoded_len(xs.len())` bytes.
+///
+/// The float formats keep NaN and infinities. The quantized ones fail with `NotFinite` or
+/// `ScaleOverflow` at the first bad block, and `out` then holds the blocks before it.
+pub fn encode_into(f: Format, xs: [f32], mut out: [u8]) fails { Error } {
+    if !f.can_encode() { fail .Unsupported { format: f } }
+    check_len(f, xs.len(), out.len())?
+    let elements = f.block_elements()
+    let bytes = f.block_bytes()
+    for i in 0..xs.len() / elements {
+        let first = i * elements
+        let at = i * bytes
+        match f {
+            .F32 => {
+                let u = xs[i].to_bits()
+                put_u16(mut out, at, u.to_u16())
+                put_u16(mut out, at + 2, (u >> 16).to_u16())
+            }
+            .F16 => put_f16(mut out, at, xs[i])
+            .BF16 => put_u16(mut out, at, bf16_bits(xs[i]))
+            .Q8_0 => put_q8_0(xs[first..first + 32], first, mut out, at)?
+            .Q4_0 => put_centered(xs[first..first + 32], first, 4, mut out, at)?
+            .Q5_0 => put_centered(xs[first..first + 32], first, 5, mut out, at)?
+            .Q4_1 => put_ranged(xs[first..first + 32], first, 4, mut out, at)?
+            .Q5_1 => put_ranged(xs[first..first + 32], first, 5, mut out, at)?
+            _ => fail .Unsupported { format: f }
+        }
+    }
+}
+
+/// Encodes `xs` as format `f` into a new vector.
+pub fn encode(f: Format, xs: [f32]) -> Vec<u8> fails { Error } {
+    let out = Vec.filled(f.encoded_len(xs.len())?, 0u8)
+    encode_into(f, xs, mut out)?
+    out
+}
+
+@inline
+priv fn put_u16(mut out: [u8], at: u64, x: u16) {
+    out[at] = (x & 255).to_u8()
+    out[at + 1] = (x >> 8).to_u8()
+}
+
+@inline
+priv fn put_f16(mut out: [u8], at: u64, x: f32) { put_u16(mut out, at, x.to_f16().to_bits()) }
+
+/// Rounds to the nearest `bf16`, ties to even, and keeps a NaN a NaN.
+@overflow(wrap)
+priv fn bf16_bits(x: f32) -> u16 {
+    let u = x.to_bits()
+    if (u & 0x7fff_ffff) > 0x7f80_0000 { return ((u >> 16) | 64).to_u16() }
+    ((u + (0x7fff + ((u >> 16) & 1))) >> 16).to_u16()
+}
+
+/// `1 / d`, or 0 where `d` is so small that the inverse isn't finite. Such a scale is 0 in `f16`,
+/// so the block decodes to a constant whatever its codes are.
+priv fn inverse(d: f32) -> f32 {
+    if d == 0.0 { return 0.0 }
+    let id = 1.0 / d
+    if is_finite(id) { id } else { 0.0 }
+}
+
+@inline
+priv fn is_finite(x: f32) -> bool { (x.to_bits() & 0x7f80_0000) != 0x7f80_0000 }
+
+/// Stores a scale or minimum of the block that starts at `first`.
+priv fn put_scale(mut out: [u8], at: u64, x: f32, first: u64) fails { Error } {
+    if !is_finite(x.to_f16().to_f32()) { fail .ScaleOverflow { index: first } }
+    put_f16(mut out, at, x)
+}
+
+/// The value with the largest magnitude, the first of equals, with its sign.
+priv fn peak(xs: [f32], first: u64) -> f32 fails { Error } {
+    let top: f32 = 0.0
+    let value: f32 = 0.0
+    for i in 0..xs.len() {
+        let x = xs[i]
+        if !is_finite(x) { fail .NotFinite { index: first + i } }
+        if x.abs() > top {
+            top = x.abs()
+            value = x
+        }
+    }
+    value
+}
+
+priv fn put_q8_0(xs: [f32], first: u64, mut out: [u8], at: u64) fails { Error } {
+    let d = peak(xs, first)?.abs() / 127.0
+    let id = inverse(d)
+    put_scale(mut out, at, d, first)?
+    for j in 0..32 { out[at + 2 + j] = (xs[j] * id).round().to_i8().to_u8() }
+}
+
+/// `Q4_0` and `Q5_0`: a signed scale maps the peak to the lowest code.
+priv fn put_centered(xs: [f32], first: u64, bits: u32, mut out: [u8], at: u64) fails { Error } {
+    let middle: f32 = if bits == 4 { 8.0 } else { 16.0 }
+    let d = peak(xs, first)? / -middle
+    let id = inverse(d)
+    put_scale(mut out, at, d, first)?
+    let codes: [u8; 32] = [0; 32]
+    let most = (1u8 << bits.to_u8()) - 1
+    for j in 0..32 { codes[j] = std.num.min((xs[j] * id + (middle + 0.5)).to_u8(), most) }
+    put_codes(codes, bits, mut out, at + 2)
+}
+
+/// `Q4_1` and `Q5_1`: a scale and a minimum span the block's range.
+priv fn put_ranged(xs: [f32], first: u64, bits: u32, mut out: [u8], at: u64) fails { Error } {
+    let _ = peak(xs, first)?
+    let low = xs[0]
+    let high = xs[0]
+    for x in xs {
+        if x < low { low = x }
+        if x > high { high = x }
+    }
+    let most = (1u8 << bits.to_u8()) - 1
+    let d = (high - low) / most.to_f32()
+    let id = inverse(d)
+    put_scale(mut out, at, d, first)?
+    put_scale(mut out, at + 2, low, first)?
+    let codes: [u8; 32] = [0; 32]
+    for j in 0..32 { codes[j] = std.num.min(((xs[j] - low) * id + 0.5).to_u8(), most) }
+    put_codes(codes, bits, mut out, at + 4)
+}
+
+/// Packs 32 codes: the fifth bits first, if there are any, then the nibbles.
+priv fn put_codes(codes: [u8], bits: u32, mut out: [u8], at: u64) {
+    let nibbles = at
+    if bits == 5 {
+        for k in 0..4 {
+            let byte: u8 = 0
+            for j in 0..8 { byte = byte | ((codes[k * 8 + j] >> 4) << j.to_u8()) }
+            out[at + k] = byte
+        }
+        nibbles = at + 4
+    }
+    for j in 0..16 { out[nibbles + j] = (codes[j] & 15) | ((codes[16 + j] & 15) << 4) }
+}

@@ -1,0 +1,96 @@
+/// Bit-for-bit comparison with ggml. The hashes come from `oracle/golden.c`, which feeds the same
+/// generated inputs to ggml's own C code. See `oracle/README.md`.
+namespace ggmlq
+
+priv const BLOCKS: u64 = 64
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u32 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    (state >> 32).to_u32()
+}
+
+@overflow(wrap)
+priv fn fnv(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+priv fn hash_floats(xs: [f32]) -> u64 fails { Error } { fnv(encode(.F32, xs)?) }
+
+priv fn floats(n: u64, seed: u64) -> Vec<f32> {
+    let state = seed
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let r = next(mut state)
+        let kind = i / 32 % 3
+        if kind == 0 {
+            let e = 110 + next(mut state) % 30
+            out.push(std.f32.from_bits((r & 0x807f_ffff) | (e << 23)))
+        } else if kind == 1 {
+            out.push(((r % 2001).to_i32() - 1000).to_f32() / 100.0)
+        } else {
+            out.push(((r % 3).to_i32() - 1).to_f32())
+        }
+    }
+    out
+}
+
+/// Random blocks, with the `f16` scales at `s0` and `s1` made finite.
+priv fn blocks(f: Format, s0: u64, s1: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    let bytes = f.block_bytes()
+    let out: Vec<u8> = []
+    for _ in 0..bytes * BLOCKS { out.push((next(mut state) & 255).to_u8()) }
+    for i in 0..BLOCKS {
+        out[i * bytes + s0 + 1] = out[i * bytes + s0 + 1] & 0xbf
+        out[i * bytes + s1 + 1] = out[i * bytes + s1 + 1] & 0xbf
+    }
+    out
+}
+
+priv fn decoded(f: Format, s0: u64, s1: u64) -> u64 fails { Error } {
+    hash_floats(decode(f, blocks(f, s0, s1, 1000 + f.ggml_type().to_u64()))?)?
+}
+
+test "decoding matches ggml bit for bit" {
+    assert decoded(.F16, 0, 0)? == 0xffe9a1fbca1fec8f
+    assert decoded(.BF16, 0, 0)? == 0xaf1edae0293acf1d
+    assert decoded(.Q4_0, 0, 0)? == 0x9bd5785cbfe28810
+    assert decoded(.Q4_1, 0, 2)? == 0x836e907a4c02293b
+    assert decoded(.Q5_0, 0, 0)? == 0x67403bd6ff9b559a
+    assert decoded(.Q5_1, 0, 2)? == 0xc9cb1366fa6cc03d
+    assert decoded(.Q8_0, 0, 0)? == 0xfc6fbb6667fa5b5d
+    assert decoded(.Q2_K, 80, 82)? == 0x1b5f687e1350328e
+    assert decoded(.Q3_K, 108, 108)? == 0x789276a820f80bd1
+    assert decoded(.Q4_K, 0, 2)? == 0x3934c2116472cb79
+    assert decoded(.Q5_K, 0, 2)? == 0xd9da97bf3014e5fe
+    assert decoded(.Q6_K, 208, 208)? == 0xd368c2ec96488714
+    assert decoded(.TQ1_0, 52, 52)? == 0x56279f0bf833b713
+    assert decoded(.TQ2_0, 64, 64)? == 0x50e3d94db1a41ac1
+}
+
+test "encoding matches ggml's reference quantizers byte for byte" {
+    let xs = floats(32 * BLOCKS, 77)
+    assert fnv(encode(.F16, xs)?) == 0x0c75e7cce8d5deb1
+    assert fnv(encode(.BF16, xs)?) == 0x95cc3be2022252b0
+    assert fnv(encode(.Q4_0, xs)?) == 0x2dbec63f61b7f06d
+    assert fnv(encode(.Q4_1, xs)?) == 0xbaa0dd6da99d6c02
+    assert fnv(encode(.Q5_0, xs)?) == 0x857d036871b7d383
+    assert fnv(encode(.Q5_1, xs)?) == 0xee46a6dce9101efd
+    assert fnv(encode(.Q8_0, xs)?) == 0x6e082be26c44f987
+}
+
+priv fn product(f: Format, s1: u64) -> u32 fails { Error } {
+    let bytes = f.encoded_len(2048)?
+    Activations.new(f, floats(2048, 99))?.dot(blocks(f, 0, s1, 555)[0..bytes])?.to_bits()
+}
+
+test "integer products match ggml's AVX2 kernels bit for bit" {
+    assert product(.Q8_0, 0)? == 0x46d6c5ea
+    assert product(.Q4_0, 0)? == 0xc7c7f488
+    assert product(.Q4_K, 2)? == 0x4ae02290
+}

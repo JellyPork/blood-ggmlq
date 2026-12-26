@@ -1,0 +1,85 @@
+/// Lists the tensors of a GGUF file, or decodes one to raw little-endian `f32`.
+namespace ggmlq_cli
+
+const USAGE: str = "usage: ggmlq-cli list MODEL.gguf\n       ggmlq-cli decode MODEL.gguf TENSOR OUT.f32\n"
+
+/// What can go wrong with a model file, as a message for the user.
+@derive(Show)
+pub struct BadModel { pub message: str }
+
+priv fn inspect(file: [u8]) -> gguf.Info fails { BadModel } {
+    let info = gguf.inspect(file, file.len())
+    if !info.is_ok() { fail BadModel { message: "not a valid GGUF file: ${info.status}" } }
+    info
+}
+
+/// One line per tensor: name, format, shape, and the smallest and largest value.
+pub fn list(file: [u8]) -> str fails { BadModel } {
+    let info = inspect(file)?
+    let out = ""
+    let it = gguf.TensorIter.new(info)
+    while it.next(file) is .Some(t) {
+        let name = t.name.to_str(file) ?? "(name isn't UTF-8)"
+        let range = tensor(file, info, t) catch { BadModel { message } => { out.push("$name\t$message\n"); continue } }
+        let (f, bytes) = range
+        // One row at a time, so a large model needs little memory.
+        let row = Vec.filled(t.dims[0], 0.0f32)
+        let step = f.encoded_len(t.dims[0]) catch { e => fail BadModel { message: "$name: $e" } }
+        let low = std.f32.INFINITY
+        let high = -std.f32.INFINITY
+        for r in 0..bytes.len() / step {
+            ggmlq.decode_into(f, bytes[r * step..(r + 1) * step], mut row) catch { e => fail BadModel { message: "$name: $e" } }
+            for x in row {
+                low = std.num.min(low, x)
+                high = std.num.max(high, x)
+            }
+        }
+        out.push("$name\t$f\t${t.dims[0]}x${t.dims[1]}x${t.dims[2]}x${t.dims[3]}\t$low\t$high\n")
+    }
+    out
+}
+
+/// The format and bytes of tensor `t`.
+priv fn tensor(file: [u8], info: gguf.Info, t: gguf.TensorInfo) -> (ggmlq.Format, [u8]) fails { BadModel } {
+    let .Some(f) = ggmlq.Format.from_ggml_type(t.elem_type) else {
+        fail BadModel { message: "ggml type ${t.elem_type} isn't supported" }
+    }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail BadModel { message: "bad tensor offset" } }
+    let .Some(bytes) = span.slice(file) else { fail BadModel { message: "tensor is cut short" } }
+    (f, bytes)
+}
+
+/// Decodes tensor `name` to little-endian `f32` bytes.
+pub fn decode(file: [u8], name: str) -> Vec<u8> fails { BadModel } {
+    let info = inspect(file)?
+    let .Some(t) = gguf.find_tensor(file, info, name) else { fail BadModel { message: "no tensor named $name" } }
+    let (f, bytes) = tensor(file, info, t)?
+    let values = ggmlq.decode(f, bytes) catch { e => fail BadModel { message: "$name: $e" } }
+    ggmlq.encode(.F32, values) catch { e => fail BadModel { message: "$name: $e" } }
+}
+
+priv fn run(file: [u8], args: [str]) -> Vec<u8> fails { BadModel } {
+    if args[0] == "decode" { decode(file, args[2])? } else { std.bytes.of_str(list(file)?) }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        let want: u64 = if args.len() > 0 && args[0] == "decode" { 4 } else { 2 }
+        if args.len() != want || (args[0] != "list" && args[0] != "decode") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+        let result = try run(file.view_of(), args)
+        std.ReadMap.close(move file) catch { e => std.sys.Stdio.eprintln("ggmlq-cli: closing ${args[1]}: $e") }
+        match move result {
+            .Ok(bytes) => if want == 4 { std.sys.Fs.write(args[3], bytes)? } else { std.sys.Stdio.write_out(bytes)? }
+            .Err(e) => fail e
+        }
+        0
+    } catch {
+        BadModel { message } => { std.sys.Stdio.eprintln("ggmlq-cli: $message"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("ggmlq-cli: $path: $kind"); 1 }
+    }
+}

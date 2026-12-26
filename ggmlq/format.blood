@@ -1,0 +1,130 @@
+/// Block-quantized tensor formats of ggml and GGUF, in pure Blood.
+///
+/// [[Format]] names a format and knows its block geometry. [[decode_into]] and [[encode_into]]
+/// convert whole tensors or rows, and [[Activations]] multiplies quantized rows by a vector
+/// without decoding them.
+///
+/// Reference: ggml's `ggml-quants.c` and `ggml-common.h` (MIT, The ggml authors).
+namespace ggmlq
+
+/// A ggml tensor type that this package can read.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    F32,
+    F16,
+    BF16,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_0,
+    Q2_K,
+    Q3_K,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    TQ1_0,
+    TQ2_0,
+}
+
+/// Why a conversion was refused. Nothing is written to the output unless noted on the function.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// `elements` isn't a whole number of blocks of `block` elements.
+    PartialBlock { elements: u64, block: u64 },
+    /// A buffer holds `got` items where the shape needs `want`.
+    BadLength { want: u64, got: u64 },
+    /// The value at `index` is a NaN or an infinity, which the format can't hold.
+    NotFinite { index: u64 },
+    /// The block that starts at `index` needs a scale beyond the range of `f16`.
+    ScaleOverflow { index: u64 },
+    /// The operation isn't available for `format`.
+    Unsupported { format: Format },
+}
+
+/// Every format, in the order of their `ggml_type` tags.
+pub const FORMATS: [Format; 15] = [
+    .F32, .F16, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .BF16,
+    .TQ1_0, .TQ2_0,
+]
+
+/// The format behind a `ggml_type` tag, such as `gguf.TensorInfo.elem_type`, or `.None` if this
+/// package doesn't read it.
+pub fn Format.from_ggml_type(tag: u32) -> Option<Format> {
+    for f in FORMATS {
+        if f.ggml_type() == tag { return .Some(f) }
+    }
+    .None
+}
+
+/// The `ggml_type` tag that GGUF files store.
+pub fn Format.ggml_type(f: Format) -> u32 {
+    match f {
+        .F32 => 0,
+        .F16 => 1,
+        .Q4_0 => 2,
+        .Q4_1 => 3,
+        .Q5_0 => 6,
+        .Q5_1 => 7,
+        .Q8_0 => 8,
+        .Q2_K => 10,
+        .Q3_K => 11,
+        .Q4_K => 12,
+        .Q5_K => 13,
+        .Q6_K => 14,
+        .BF16 => 30,
+        .TQ1_0 => 34,
+        .TQ2_0 => 35,
+    }
+}
+
+/// Elements in one block.
+pub fn Format.block_elements(f: Format) -> u64 {
+    match f {
+        .F32 | .F16 | .BF16 => 1,
+        .Q4_0 | .Q4_1 | .Q5_0 | .Q5_1 | .Q8_0 => 32,
+        .Q2_K | .Q3_K | .Q4_K | .Q5_K | .Q6_K | .TQ1_0 | .TQ2_0 => 256,
+    }
+}
+
+/// Bytes in one block.
+pub fn Format.block_bytes(f: Format) -> u64 {
+    match f {
+        .F32 => 4,
+        .F16 | .BF16 => 2,
+        .Q4_0 => 18,
+        .Q4_1 => 20,
+        .Q5_0 => 22,
+        .Q5_1 => 24,
+        .Q8_0 => 34,
+        .Q2_K => 84,
+        .Q3_K => 110,
+        .Q4_K => 144,
+        .Q5_K => 176,
+        .Q6_K => 210,
+        .TQ1_0 => 54,
+        .TQ2_0 => 66,
+    }
+}
+
+/// Bytes that `elements` values take. Fails with `PartialBlock` unless they fill whole blocks, and
+/// with `BadLength` if the size doesn't fit in a `u64`.
+pub fn Format.encoded_len(f: Format, elements: u64) -> u64 fails { Error } {
+    let block = f.block_elements()
+    if elements % block != 0 { fail .PartialBlock { elements, block } }
+    let blocks = elements / block
+    if blocks > std.u64.MAX / f.block_bytes() { fail .BadLength { want: std.u64.MAX, got: elements } }
+    blocks * f.block_bytes()
+}
+
+/// Fails unless `src` holds exactly `elements` values of `f`.
+priv fn check_len(f: Format, elements: u64, got: u64) fails { Error } {
+    let want = f.encoded_len(elements)?
+    if got != want { fail .BadLength { want, got } }
+}
+
+@inline
+priv fn read_u16(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+@inline
+priv fn read_f16(b: [u8], at: u64) -> f32 { std.f16.from_bits(read_u16(b, at)).to_f32() }

@@ -1,0 +1,4 @@
+.blood/
+*.o
+*.f32
+/ggmlq-cli
