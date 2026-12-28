@@ -2,6 +2,7 @@
 
 | ggmlq | Blood | Checked on |
 |---|---|---|
+| 0.1.1 | 0.0.26 | Linux x86-64 (Arch, glibc 2.44, Clang 23), Intel i5-11400H |
 | 0.1.0 | 0.0.23 | Linux x86-64 (Arch, glibc 2.44, Clang 23), Intel i5-11400H |
 
 Blood has no backward compatibility before 1.0, so expect each Blood release to need a new `ggmlq`

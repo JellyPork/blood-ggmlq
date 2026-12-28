@@ -2,6 +2,6 @@
 /// files use. No capabilities, no FFI, no dependencies outside `std`.
 Package {
     name: "ggmlq"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
 }

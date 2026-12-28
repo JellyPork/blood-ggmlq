@@ -1,13 +1,13 @@
 namespace ggmlq_cli
 
-priv fn text(mut w: std.bytes.Writer, s: str) {
+priv fn text(mut w: Vec<u8>, s: str) {
     w.push_u64_le(s.len())
     w.push_bytes(s)
 }
 
 /// A GGUF file with one tensor of 2 rows of 32 values and no metadata.
 priv fn model(tag: u32, data: [u8]) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     w.push_u32_le(gguf.MAGIC_LE)
     w.push_u32_le(3)
     w.push_u64_le(1)
@@ -18,9 +18,9 @@ priv fn model(tag: u32, data: [u8]) -> Vec<u8> {
     w.push_u64_le(2)
     w.push_u32_le(tag)
     w.push_u64_le(0)
-    while w.view_of().len() % 32 != 0 { w.push_u8(0) }
+    while w.view_of().len() % 32 != 0 { w.push(0) }
     w.push_bytes(data)
-    w.into_vec()
+    w
 }
 
 test "lists and decodes a tensor" {

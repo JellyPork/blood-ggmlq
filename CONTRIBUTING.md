@@ -2,7 +2,7 @@
 
 Issues and pull requests are welcome.
 
-1. Install Blood 0.0.23 and Clang 16 or newer, then run `blood pkg fetch`.
+1. Install Blood 0.0.26 and Clang 16 or newer, then run `blood pkg fetch`.
 2. Make the change, with a test that fails without it.
 3. Run the same checks as CI: `blood check && blood lint && blood test && blood test --release --skip-tag property`.
 

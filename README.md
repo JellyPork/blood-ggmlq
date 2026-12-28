@@ -9,7 +9,7 @@ results have the same bits as ggml's.
 
 > [!WARNING]
 > This package is experimental. Blood is pre-alpha and its ownership checker has known gaps. I test
-> against ggml, but nobody has audited the code. Only Blood 0.0.23 is
+> against ggml, but nobody has audited the code. Only Blood 0.0.26 is
 > [supported](COMPATIBILITY.md).
 
 The library asks for no capabilities and has no FFI or `unsafe` code. If a length is wrong, an input
@@ -18,7 +18,7 @@ is NaN or infinite, or a scale doesn't fit the format, you get a typed error.
 ## Install
 
 ```sh
-blood pkg add github:JellyPork/blood-ggmlq@v0.1.0 --path ggmlq
+blood pkg add github:JellyPork/blood-ggmlq@v0.1.1 --path ggmlq
 blood pkg lock
 ```
 
@@ -92,8 +92,8 @@ bits can differ.
 
 ## Speed
 
-Products are slower than ggml's. On my laptop they take 2.2 to 3.5 times as long, or 1.4 to 1.8 times
-if you build with `BLOOD_CPU=native`. Decoding takes 0.25 to 1.24 times as long, depending on the
+Products are slower than ggml's. On my laptop they take 2.1 to 3.7 times as long, or 1.4 to 1.8 times
+if you build with `BLOOD_CPU=native`. Decoding takes 0.25 to 1.30 times as long, depending on the
 format. The [benchmark page](bench/README.md) has every number and how I measured it.
 
 ## More
